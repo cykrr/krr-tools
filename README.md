@@ -1,44 +1,25 @@
-# barr
+# rr-tools
 
-A hyper-efficient, zero-fork battery status monitor written in C. 
+A minimalist, high-performance C toolset for Linux tablets running Sway. 
+Designed for maximum battery life and zero process-forking overhead.
 
-`barr` (derived from **krr**) is designed to provide real-time battery telemetry with the smallest possible resource footprint. Unlike shell scripts that fork `date` or `cat` every few seconds, `barr` performs direct syscalls and stays resident in memory.
+## 🛠 The Tools
 
-## ⚡ Peak Performance Features
-* **Zero Subshells:** No expensive process forking.
-* **Native Time:** Uses C's `strftime` (equivalent to `printf %(...)T`).
-* **Direct Sysfs:** Reads directly from `/sys/class/power_supply/`.
-* **Flat Memory:** No dynamic allocation (`malloc`); constant RAM usage.
+| Binary | Purpose | Logic |
+| :--- | :--- | :--- |
+| **`barr`** | **Status Daemon** | Continuous stream for `swaybar`. Handles time & battery telemetry. |
+| **`batr`** | **Logic Gate** | High-speed battery check for `swayidle` (replacement for `onbat`). |
 
-## 🛠 Building
-Requires `gcc` or `clang`.
+## ⚡ Why C? (The "Peak" Advantage)
+On a tablet, every CPU wake-up costs battery. 
+- **Zero Forks:** Unlike shell scripts, these tools don't spawn sub-processes (`date`, `cat`, `grep`).
+- **Memory Static:** No dynamic allocation (`malloc`). Constant, tiny RSS footprint.
+- **Race to Sleep:** Optimized with `-O3 -march=native` to finish execution and let the CPU idle faster.
 
-```bash
-gcc -O3 barr.c -o barr
+## ⚙️ Configuration
+Settings are baked in at compile-time for efficiency. Edit `config.h` to set your `sysfs` paths and update intervals.
 
-```
-
-## 🚀 Usage
-
-Simply run the binary. It is designed to be piped into status bars like `i3blocks`, `dwm`, or `swaybar`.
-
-```bash
-./barr
-
-```
-
-## 📂 Structure
-
-* `barr.c`: The core logic.
-* `Makefile`: Optimized build instructions.
-
----
-
-*Part of the **rr** toolset.*
-
-```
-
----
-
-### A Small Optimization for your `barr.c`
-If you want to make it even more "Peak C," you can use a **static buffer** and `snprintf` to ensure you never overflow your strings when reading from the kernel.
+```c
+/* config.h */
+#define BATT_CAP "/sys/class/power_supply/sbs-12-000b/capacity"
+#define INTERVAL 5
