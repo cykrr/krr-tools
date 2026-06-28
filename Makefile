@@ -1,4 +1,4 @@
-# barr & batr - rr toolset for Linux Tablets
+# barr, batr & kbdd — krr-tools for Linux Tablets
 CC       := gcc
 CFLAGS   := -O3 -march=native -Wall -Wextra
 PREFIX   := $(HOME)/.local
@@ -9,33 +9,36 @@ BUILDDIR   := ./build
 # Targets
 BARR     := barr
 BATR     := batr
+KBDD     := kbdd
 
-SOURCES  := barr/barr.c batr/batr.c
+SOURCES  := barr/barr.c batr/batr.c kbdd/kbdd.c
 HEADERS  := config.h
 
 CFLAGS   := -I.
-TARGETS  := $(BUILDDIR)/$(BARR) $(BUILDDIR)/$(BATR)
+TARGETS  := $(BUILDDIR)/$(BARR) $(BUILDDIR)/$(BATR) $(BUILDDIR)/$(KBDD)
 
 .PHONY: all install uninstall clean
 
-
-
-
-# Default: $(BUILDDIR) both
+# Default: build all
 all: $(TARGETS)
 
 # Build the status bar daemon
 $(BUILDDIR)/$(BARR): barr/barr.c $(HEADERS)
-	@mkdir -p ./$(BUILDDIR)
+	@mkdir -p $(BUILDDIR)
 	@echo "CC  $@"
 	@$(CC) $(CFLAGS) barr/barr.c -o $(BUILDDIR)/$(BARR)
 
-# $(BUILDDIR) the battery checker (logic gate)
+# Build the battery checker (logic gate)
 $(BUILDDIR)/$(BATR): batr/batr.c $(HEADERS)
-	@mkdir -p ./$(BUILDDIR)
+	@mkdir -p $(BUILDDIR)
 	@echo "CC  $@"
 	@$(CC) $(CFLAGS) batr/batr.c -o $(BUILDDIR)/$(BATR)
-	
+
+# Build the keyboard dock daemon
+$(BUILDDIR)/$(KBDD): kbdd/kbdd.c $(HEADERS)
+	@mkdir -p $(BUILDDIR)
+	@echo "CC  $@"
+	@$(CC) $(CFLAGS) kbdd/kbdd.c -o $(BUILDDIR)/$(KBDD)
 
 # Install to ~/.local/bin
 install: all
@@ -43,14 +46,15 @@ install: all
 	@mkdir -p $(BINDIR)
 	@install -m 755 $(BUILDDIR)/$(BARR) $(BINDIR)/$(BARR)
 	@install -m 755 $(BUILDDIR)/$(BATR) $(BINDIR)/$(BATR)
+	@install -m 755 $(BUILDDIR)/$(KBDD) $(BINDIR)/$(KBDD)
 	@echo "Peak Sway tools installed."
 
 # Remove from ~/.local/bin
 uninstall:
 	@echo "Removing binaries..."
-	@rm -f $(BINDIR)/$(BARR) $(BINDIR)/$(BATR)
+	@rm -f $(BINDIR)/$(BARR) $(BINDIR)/$(BATR) $(BINDIR)/$(KBDD)
 
 # Clean build artifacts
 clean:
 	@echo "Cleaning..."
-	@rm -f $(BUILDDIR)/$(BARR) $(BUILDDIR)/$(BATR)
+	@rm -f $(BUILDDIR)/$(BARR) $(BUILDDIR)/$(BATR) $(BUILDDIR)/$(KBDD)
