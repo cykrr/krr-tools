@@ -1,14 +1,15 @@
 /*
- * kbdd — Keyboard Dock Daemon
+ * kbdd — Keyboard Dock Daemon + Auto-rotation
  *
  * Monitors /dev/input/ for a USB keyboard dock being connected or
- * disconnected and automatically switches display orientation + toggles
- * an on-screen keyboard.
+ * disconnected. When the keyboard is undocked, reads the Chrome OS EC
+ * accelerometer to auto-rotate the display and show/hide the virtual
+ * keyboard based on orientation.
  *
- * Usage:  kbdd            # run as daemon (use `exec` in sway config)
- *         kbdd -d         # dry-run / debug (print what would be done)
+ *   Keyboard plugged    → locked to landscape, no virtual keyboard
+ *   Keyboard unplugged  → auto-rotate via accel, virtual keyboard in portrait
  *
- * Build:  gcc -O3 -march=native -Wall -Wextra -I. kbdd/kbdd.c -o build/kbdd
+ * Build:  gcc -O3 -march=native -Wall -Wextra -I. kbdd/kbdd.c -o build/kbdd -lm
  */
 
 #define _GNU_SOURCE
@@ -24,96 +25,82 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <time.h>
+#include <stdarg.h>
+
+/* Absolute value for floats (avoids -lm) */
+static inline float ffabs(float x) { return x < 0.0f ? -x : x; }
 
 #include "config.h"
 
 /* ────────────────────────────────────────────────────────────────────
- *  Configuration  (override these in config.h)
+ *  Configuration defaults (override in config.h)
  * ──────────────────────────────────────────────────────────────────── */
 
 #ifndef KBD_VENDOR
 #define KBD_VENDOR "Google_Inc._Hammer"
 #endif
-
 #ifndef KBD_PRODUCT
 #define KBD_PRODUCT "event-kbd"
 #endif
-
 #ifndef INPUT_BY_ID
 #define INPUT_BY_ID "/dev/input/by-id"
 #endif
-
 #ifndef INPUT_DIR
 #define INPUT_DIR   "/dev/input"
 #endif
-
-/* swaymsg binary (must be on PATH, or give absolute) */
 #ifndef SWAYMSG
 #define SWAYMSG "swaymsg"
 #endif
-
 #ifndef NOTIFY_SEND
 #define NOTIFY_SEND "notify-send"
 #endif
-
 #ifndef OSK_BIN
 #define OSK_BIN "/usr/bin/wvkbd-mobintl"
 #endif
-
-/* Log file for debugging the on-screen keyboard (empty = no log) */
 #ifndef KBDD_LOG
 #define KBDD_LOG "/tmp/kbdd.log"
 #endif
 
-/* Display orientation transforms (Sway rotations)
- *   0   = normal (no rotation)
- *   90  = 90° clockwise
- *   180 = 180°
- *   270 = 90° counter-clockwise (or 270° clockwise)
- *
- * If your screen is upside-down or sideways, tweak these two values.
- * Tip: use `swaymsg output DSI-1 transform 90` etc. to find the right ones.
- */
-#ifndef TRANSFORM_DOCKED
-#define TRANSFORM_DOCKED 0        /* landscape when keyboard plugged */
-#endif
-#ifndef TRANSFORM_UNDOCKED
-#define TRANSFORM_UNDOCKED 90     /* portrait when keyboard unplugged */
-#endif
-
-/* Startup delay in ms — lets udev settle before initial detection */
-#ifndef STARTUP_DELAY_MS
-#define STARTUP_DELAY_MS 500
-#endif
-
 /* ────────────────────────────────────────────────────────────────────
- *  Notifications (toggle at compile time)
+ *  Logging
  * ──────────────────────────────────────────────────────────────────── */
 
-#ifndef ENABLE_NOTIFICATIONS
-#define ENABLE_NOTIFICATIONS 1
-#endif
+static void
+log_msg(const char *fmt, ...)
+{
+    const char *log = KBDD_LOG;
+    if (!log || !log[0]) return;
 
-#if ENABLE_NOTIFICATIONS
+    int fd = open(log, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) return;
+
+    char buf[512];
+    int n = snprintf(buf, sizeof(buf), "[%ld] ", (long)time(NULL));
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf + n, sizeof(buf) - n, fmt, ap);
+    va_end(ap);
+    write(fd, buf, strlen(buf));
+    close(fd);
+}
+
+/* ────────────────────────────────────────────────────────────────────
+ *  Notifications
+ * ──────────────────────────────────────────────────────────────────── */
+
+#if defined(ENABLE_NOTIFICATIONS) && ENABLE_NOTIFICATIONS == 0
+static void notify(const char *s, const char *b) { (void)s; (void)b; }
+#else
 static void
 notify(const char *summary, const char *body)
 {
     pid_t pid = fork();
     if (pid == 0) {
         execlp(NOTIFY_SEND, NOTIFY_SEND,
-               "--app-name=kbdd",
-               "--urgency=low",
-               "--expire-time=3000",
-               summary, body, (char *)NULL);
+               "--app-name=kbdd", "--urgency=low",
+               "--expire-time=3000", summary, body, (char *)NULL);
         _exit(127);
     }
-}
-#else
-static void
-notify(const char *summary, const char *body)
-{
-    (void)summary;
-    (void)body;
 }
 #endif
 
@@ -121,35 +108,19 @@ notify(const char *summary, const char *body)
  *  State
  * ──────────────────────────────────────────────────────────────────── */
 
-static int kb_connected = -1;   /* -1 = unknown, 0 = no, 1 = yes */
-static pid_t osk_pid = 0;
+static int    kb_connected = -1;
+static pid_t  osk_pid      = 0;
+static int    current_transform = -1;
+static int    portrait_kb_shown = 0;
 
 /* ────────────────────────────────────────────────────────────────────
- *  Helpers
+ *  Generic helpers
  * ──────────────────────────────────────────────────────────────────── */
-
-static int
-check_keyboard(void)
-{
-    DIR *dir = opendir(INPUT_BY_ID);
-    if (!dir) return 0;
-
-    struct dirent *e;
-    int found = 0;
-    while ((e = readdir(dir)) != NULL) {
-        if (strstr(e->d_name, KBD_VENDOR) &&
-            strstr(e->d_name, KBD_PRODUCT)) {
-            found = 1;
-            break;
-        }
-    }
-    closedir(dir);
-    return found;
-}
 
 static void
 run_cmd(const char *cmd)
 {
+    log_msg("kbdd: run: %s\n", cmd);
     pid_t pid = fork();
     if (pid == 0) {
         execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
@@ -157,18 +128,51 @@ run_cmd(const char *cmd)
     }
 }
 
+static int
+check_keyboard(void)
+{
+    DIR *dir = opendir(INPUT_BY_ID);
+    if (!dir) {
+        log_msg("kbdd: check_keyboard: can't open %s (%m)\n", INPUT_BY_ID);
+        return 0;
+    }
+    struct dirent *e;
+    char found_name[256];
+    int found = 0;
+    while ((e = readdir(dir)) != NULL) {
+        if (strstr(e->d_name, KBD_VENDOR) &&
+            strstr(e->d_name, KBD_PRODUCT)) {
+            strncpy(found_name, e->d_name, sizeof(found_name) - 1);
+            found_name[sizeof(found_name) - 1] = '\0';
+            found = 1;
+            break;
+        }
+    }
+    closedir(dir);
+    if (found) {
+        log_msg("kbdd: check_keyboard: FOUND (%s)\n", found_name);
+        return 1;
+    }
+    log_msg("kbdd: check_keyboard: not found\n");
+    return 0;
+}
+
+/* ────────────────────────────────────────────────────────────────────
+ *  Virtual keyboard management
+ * ──────────────────────────────────────────────────────────────────── */
+
 static void
 start_osk(void)
 {
     if (osk_pid > 0) {
-        if (kill(osk_pid, 0) == 0)
+        if (kill(osk_pid, 0) == 0) {
+            log_msg("kbdd: start_osk: already running (pid %d)\n", osk_pid);
             return;
+        }
         osk_pid = 0;
     }
-
     pid_t pid = fork();
     if (pid == 0) {
-        /* Child: redirect stdout/stderr to log, then exec */
         const char *log = KBDD_LOG;
         if (log && log[0]) {
             int fd = open(log, O_WRONLY | O_CREAT | O_APPEND, 0644);
@@ -177,17 +181,12 @@ start_osk(void)
                 dup2(fd, STDERR_FILENO);
                 if (fd > STDERR_FILENO) close(fd);
             }
-            /* Stamp the log entry */
-            dprintf(STDERR_FILENO, "\n--- kbdd: starting %s at %ld ---\n",
-                    OSK_BIN, (long)time(NULL));
         }
-        /* Ensure WAYLAND_DISPLAY is inherited from parent */
         execl(OSK_BIN, OSK_BIN, (char *)NULL);
-        /* If exec fails, log it */
         if (log && log[0]) {
             int fd = open(log, O_WRONLY | O_CREAT | O_APPEND, 0644);
             if (fd >= 0) {
-                dprintf(fd, "kbdd: exec failed: %m\n");
+                dprintf(fd, "kbdd: exec wvkbd failed: %m\n");
                 close(fd);
             }
         }
@@ -195,7 +194,9 @@ start_osk(void)
     }
     if (pid > 0) {
         osk_pid = pid;
-        notify("kbdd", "Virtual keyboard started");
+        portrait_kb_shown = 1;
+        log_msg("kbdd: wvkbd started (pid %d)\n", pid);
+        notify("kbdd", "Virtual keyboard shown");
     }
 }
 
@@ -210,47 +211,142 @@ stop_osk(void)
         osk_pid = 0;
     }
     run_cmd("pkill -x wvkbd-mobintl 2>/dev/null");
-    notify("kbdd", "Virtual keyboard stopped");
+    portrait_kb_shown = 0;
+    log_msg("kbdd: wvkbd stopped\n");
+    notify("kbdd", "Virtual keyboard hidden");
 }
 
 /* ────────────────────────────────────────────────────────────────────
- *  State transitions
+ *  Display rotation
+ * ──────────────────────────────────────────────────────────────────── */
+
+static void
+set_transform(int transform)
+{
+    if (transform == current_transform) {
+        log_msg("kbdd: set_transform %d (already set, skip)\n", transform);
+        return;
+    }
+    current_transform = transform;
+
+    char cmd[128];
+    snprintf(cmd, sizeof(cmd), SWAYMSG " output " SWAY_OUTPUT " transform %d", transform);
+    log_msg("kbdd: set_transform → %d (%s)\n", transform, cmd);
+    run_cmd(cmd);
+}
+
+/* ────────────────────────────────────────────────────────────────────
+ *  Accelerometer orientation detection
+ * ──────────────────────────────────────────────────────────────────── */
+
+#if ENABLE_AUTO_ROTATE
+
+static int
+read_accel_raw(const char *attr)
+{
+    char path[384];
+    snprintf(path, sizeof(path), "%s/%s", ACCEL_DEV, attr);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        log_msg("accel: open failed %s (%m)\n", path);
+        return 0;
+    }
+    char buf[32];
+    int n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) {
+        log_msg("accel: read failed %s (%m)\n", path);
+        return 0;
+    }
+    buf[n] = '\0';
+    return atoi(buf);
+}
+
+static int
+get_gravity(float *gx, float *gy, float *gz)
+{
+    int rx = read_accel_raw("in_accel_x_raw");
+    int ry = read_accel_raw("in_accel_y_raw");
+    int rz = read_accel_raw("in_accel_z_raw");
+
+    log_msg("accel: raw x=%d y=%d z=%d\n", rx, ry, rz);
+
+    *gx = (float)rx * ACCEL_SCALE;
+    *gy = (float)ry * ACCEL_SCALE;
+    *gz = (float)rz * ACCEL_SCALE;
+
+    log_msg("accel: grav x=%.2f y=%.2f z=%.2f m/s²\n", *gx, *gy, *gz);
+
+    if (rx == 0 && ry == 0 && rz == 0) {
+        log_msg("accel: all zero — device node missing?\n");
+        return -1;
+    }
+    return 0;
+}
+
+static int
+detect_orientation(void)
+{
+    float gx, gy, gz;
+    if (get_gravity(&gx, &gy, &gz) < 0) {
+        log_msg("orient: get_gravity failed, keeping current\n");
+        return current_transform;
+    }
+
+    float ax = ffabs(gx), ay = ffabs(gy), az = ffabs(gz);
+    float maxg = (ax > ay) ? (ax > az ? ax : az) : (ay > az ? ay : az);
+
+    log_msg("orient: ax=%.2f ay=%.2f az=%.2f maxg=%.2f thresh=%.1f\n",
+            ax, ay, az, maxg, (double)ACCEL_THRESHOLD);
+
+    if (maxg < ACCEL_THRESHOLD) {
+        log_msg("orient: below threshold, keep current\n");
+        return current_transform;
+    }
+
+    /* If Z is dominant (>2× next axis), device is flat — keep current */
+    float next_xy = (ax > ay) ? ax : ay;
+    if (az > ax && az > ay && az >= 2.0f * next_xy) {
+        log_msg("orient: Z dominant (flat), keep current\n");
+        return current_transform;
+    }
+
+    int t;
+    if (ay >= ax) {
+        t = (gy > 0) ? AXIS_PLUS_Y_TRANSFORM : AXIS_MINUS_Y_TRANSFORM;
+        log_msg("orient: Y dominant (gy=%.2f) → transform %d\n", gy, t);
+    } else {
+        t = (gx > 0) ? AXIS_PLUS_X_TRANSFORM : AXIS_MINUS_X_TRANSFORM;
+        log_msg("orient: X dominant (gx=%.2f) → transform %d\n", gx, t);
+    }
+    return t;
+}
+#endif /* ENABLE_AUTO_ROTATE */
+
+/* ────────────────────────────────────────────────────────────────────
+ *  High-level transitions
  * ──────────────────────────────────────────────────────────────────── */
 
 static void
 transition_to_docked(void)
 {
-    if (kb_connected == 1)
-        return;
+    if (kb_connected == 1) return;
     kb_connected = 1;
-
-    char cmd[256];
-
-    snprintf(cmd, sizeof(cmd),
-             SWAYMSG " output " SWAY_OUTPUT " transform %d",
-             TRANSFORM_DOCKED);
-    run_cmd(cmd);
-
+    log_msg("=== transition → DOCKED ===\n");
+    notify("kbdd", "Keyboard docked — landscape");
+    set_transform(TRANSFORM_DOCKED);
     stop_osk();
-    notify("kbdd", "Keyboard docked — landscape mode");
 }
 
 static void
 transition_to_undocked(void)
 {
-    if (kb_connected == 0)
-        return;
+    if (kb_connected == 0) return;
     kb_connected = 0;
-
-    char cmd[256];
-
-    snprintf(cmd, sizeof(cmd),
-             SWAYMSG " output " SWAY_OUTPUT " transform %d",
-             TRANSFORM_UNDOCKED);
-    run_cmd(cmd);
-
-    start_osk();
+    log_msg("=== transition → UNDOCKED ===\n");
     notify("kbdd", "Keyboard undocked — tablet mode");
+    /* Don't force any rotation — the main loop's accelerometer polling
+     * will pick up the current orientation with proper debounce. */
 }
 
 /* ────────────────────────────────────────────────────────────────────
@@ -261,14 +357,13 @@ static int
 setup_inotify(void)
 {
     int fd = inotify_init1(IN_NONBLOCK);
-    if (fd < 0) {
-        perror("inotify_init1");
-        return -1;
-    }
+    if (fd < 0) { perror("inotify_init1"); return -1; }
 
     if (inotify_add_watch(fd, INPUT_BY_ID,
                           IN_CREATE | IN_DELETE | IN_MOVED_TO | IN_MOVED_FROM |
                           IN_ATTRIB | IN_DONT_FOLLOW) < 0) {
+        log_msg("inotify: can't watch %s, falling back to %s\n",
+                INPUT_BY_ID, INPUT_DIR);
         if (inotify_add_watch(fd, INPUT_DIR,
                               IN_CREATE | IN_DELETE | IN_ATTRIB | IN_DONT_FOLLOW) < 0) {
             perror("inotify_add_watch");
@@ -276,47 +371,39 @@ setup_inotify(void)
             return -1;
         }
     }
-
     return fd;
 }
 
 /* ────────────────────────────────────────────────────────────────────
- *  Initial state detection + sync
- *
- *  On startup we wait a short while for udev to finish populating
- *  /dev/input/by-id/, then detect the current keyboard state.
+ *  Initial state detection
  * ──────────────────────────────────────────────────────────────────── */
 
 static int
 detect_initial_state(void)
 {
-    /* Give udev a moment to settle */
     struct timespec ts = {
         .tv_sec  = STARTUP_DELAY_MS / 1000,
         .tv_nsec = (STARTUP_DELAY_MS % 1000) * 1000000L
     };
     nanosleep(&ts, NULL);
 
-    /* Retry a few times if by-id directory doesn't exist yet */
     for (int i = 0; i < 5; i++) {
-        int present = check_keyboard();
-        if (present) {
-            notify("kbdd", "Startup: keyboard detected → docked mode");
+        log_msg("init: attempt %d\n", i + 1);
+        if (check_keyboard()) {
+            log_msg("init: keyboard detected → docked\n");
             return 1;
         }
-        /* Check if the directory even exists — if not, wait longer */
         struct stat st;
         if (stat(INPUT_BY_ID, &st) != 0) {
+            log_msg("init: %s not ready yet, retrying\n", INPUT_BY_ID);
             ts.tv_sec = 0;
-            ts.tv_nsec = 200000000L; /* 200ms */
+            ts.tv_nsec = 200000000L;
             nanosleep(&ts, NULL);
             continue;
         }
-        /* Directory exists, keyboard not found → undocked */
         break;
     }
-
-    notify("kbdd", "Startup: no keyboard → tablet mode");
+    log_msg("init: no keyboard found → tablet mode\n");
     return 0;
 }
 
@@ -327,101 +414,159 @@ detect_initial_state(void)
 static volatile sig_atomic_t running = 1;
 
 static void
-handle_signal(int sig)
-{
-    (void)sig;
-    running = 0;
-}
+handle_signal(int sig) { (void)sig; running = 0; }
 
 int
 main(void)
 {
-    /* Handle termination */
     struct sigaction sa = { .sa_handler = handle_signal };
     sigaction(SIGINT,  &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGHUP,  &sa, NULL);
 
-    /* Detect initial state and sync */
+    /* Clear log on each start */
+    const char *log = KBDD_LOG;
+    if (log && log[0]) {
+        int fd = open(log, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0) close(fd);
+    }
+
+    log_msg("=== kbdd v1.0 starting ===\n");
+    log_msg("ENABLE_AUTO_ROTATE=%d\n", ENABLE_AUTO_ROTATE);
+    log_msg("ACCEL_DEV=%s\n", ACCEL_DEV);
+    log_msg("ACCEL_SCALE=%f\n", (double)ACCEL_SCALE);
+    log_msg("ACCEL_THRESHOLD=%.1f\n", (double)ACCEL_THRESHOLD);
+    log_msg("ACCEL_POLL_MS=%d\n", ACCEL_POLL_MS);
+    log_msg("ACCEL_DEBOUNCE=%d\n", ACCEL_DEBOUNCE);
+    log_msg("TRANSFORM_DOCKED=%d\n", TRANSFORM_DOCKED);
+    log_msg("TRANSFORM_UNDOCKED=%d\n", TRANSFORM_UNDOCKED);
+
+    /* Detect initial state */
     int initial = detect_initial_state();
     if (initial) {
-        kb_connected = 0;  /* force */
+        kb_connected = 0;
+        current_transform = -1;
         transition_to_docked();
     } else {
-        kb_connected = 1;  /* force */
+        kb_connected = 1;
+        current_transform = -1;
         transition_to_undocked();
     }
 
     /* Set up inotify */
     int inot_fd = setup_inotify();
-    if (inot_fd < 0) {
-        /* Fallback: poll every second */
-        while (running) {
-            int now = check_keyboard();
-            if (now != kb_connected) {
-                if (now)
-                    transition_to_docked();
-                else
-                    transition_to_undocked();
-            }
-            sleep(1);
-        }
-        return 0;
-    }
 
-    /* Event loop — hybrid: inotify for instant response + periodic poll
-     * every 3s as a safety net for missed/raced events. */
-    char buf[4096]
-        __attribute__((aligned(__alignof__(struct inotify_event))));
+    /* Main event loop */
+    int iterations = 0;
+#if ENABLE_AUTO_ROTATE
     unsigned int poll_counter = 0;
+    int orient_debounce = 0;
+    int pending_transform = -1;
+#endif
 
     while (running) {
-        fd_set rfds;
-        FD_ZERO(&rfds);
-        FD_SET(inot_fd, &rfds);
-
-        struct timeval tv = {
-            .tv_sec  = 0,
-            .tv_usec = 250000  /* 250ms — responsive but low CPU */
-        };
-
-        int ret = select(inot_fd + 1, &rfds, NULL, NULL, &tv);
-        if (ret < 0) {
-            if (errno == EINTR)
-                continue;
-            break;
-        }
-
-        if (ret > 0) {
-            /* Drain all available inotify events */
-            ssize_t len;
-            while ((len = read(inot_fd, buf, sizeof(buf))) > 0) {
-                /* just consume — we'll re-check below */
+        /* ─ inotify wait ─ */
+        int inot_events = 0;
+        if (inot_fd >= 0) {
+            fd_set rfds;
+            FD_ZERO(&rfds);
+            FD_SET(inot_fd, &rfds);
+            struct timeval tv = {
+                .tv_sec  = 0,
+#if ENABLE_AUTO_ROTATE
+                .tv_usec = (ACCEL_POLL_MS % 1000) * 1000
+#else
+                .tv_usec = 250000
+#endif
+            };
+            int ret = select(inot_fd + 1, &rfds, NULL, NULL, &tv);
+            if (ret < 0) {
+                if (errno == EINTR) continue;
+                break;
             }
+            if (ret > 0) {
+                char buf[4096];
+                ssize_t len;
+                while ((len = read(inot_fd, buf, sizeof(buf))) > 0) {}
+                inot_events = 1;
+            }
+        } else {
+            usleep(250000);
         }
 
-        /* Periodic poll: throttle to every ~3s to catch missed events.
-         * The 250ms select timeout means poll_counter hits 12 every 3s. */
-        int do_check = (ret > 0);           /* inotify said something */
-        if (++poll_counter >= 12) {          /* or 3s elapsed */
+        /* ─ keyboard state check ─ */
+        int poll_kb = inot_events;
+#if ENABLE_AUTO_ROTATE
+        if (++poll_counter >= (1000 / ACCEL_POLL_MS)) {
             poll_counter = 0;
-            do_check = 1;
+            poll_kb = 1;
         }
-
-        if (do_check) {
-            int now = check_keyboard();
-            if (now != kb_connected) {
-                if (now)
+#endif
+        if (poll_kb) {
+            int now_kb = check_keyboard();
+            if (now_kb != kb_connected) {
+                if (now_kb)
                     transition_to_docked();
                 else
                     transition_to_undocked();
+                continue;
             }
         }
+
+        /* ─ accelerometer auto-rotation (only when undocked) ─ */
+#if ENABLE_AUTO_ROTATE
+        if (!kb_connected) {
+            int t = detect_orientation();
+            iterations++;
+
+            if (t >= 0 && t != current_transform) {
+                log_msg("main: t=%d != current=%d, pend=%d db=%d\n",
+                        t, current_transform, pending_transform, orient_debounce);
+
+                if (t == pending_transform) {
+                    orient_debounce++;
+                } else {
+                    pending_transform = t;
+                    orient_debounce = 0;
+                }
+
+                if (orient_debounce >= ACCEL_DEBOUNCE) {
+                    log_msg("main: DEBOUNCE REACHED! applying transform %d\n", t);
+                    set_transform(t);
+                    orient_debounce = 0;
+                    pending_transform = -1;
+
+                    int is_portrait = (t == AXIS_PLUS_X_TRANSFORM ||
+                                       t == AXIS_MINUS_X_TRANSFORM);
+                    log_msg("main: is_portrait=%d kb_shown=%d\n",
+                            is_portrait, portrait_kb_shown);
+                    if (is_portrait && !portrait_kb_shown) {
+                        start_osk();
+                    } else if (!is_portrait && portrait_kb_shown) {
+                        stop_osk();
+                    }
+                }
+            } else {
+                if (orient_debounce > 0 || pending_transform >= 0) {
+                    log_msg("main: reset debounce (t=%d == current=%d)\n",
+                            t, current_transform);
+                }
+                orient_debounce = 0;
+                pending_transform = -1;
+            }
+
+            /* Log every 50 iterations (~10s) to avoid log spam */
+            if (iterations % 50 == 0) {
+                log_msg("main: alive (iter=%d kb=%d transform=%d osk=%d)\n",
+                        iterations, kb_connected, current_transform, osk_pid);
+            }
+        }
+#endif /* ENABLE_AUTO_ROTATE */
     }
 
     /* Cleanup */
-    close(inot_fd);
+    if (inot_fd >= 0) close(inot_fd);
     stop_osk();
-
+    log_msg("=== kbdd exiting ===\n");
     return 0;
 }

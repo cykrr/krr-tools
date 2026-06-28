@@ -28,7 +28,7 @@
 /* Sway output to rotate (run `swaymsg -t get_outputs` to find yours) */
 #define SWAY_OUTPUT "DSI-1"
 
-/* The on-screen keyboard binary path */
+/* Virtual keyboard binary */
 #define OSK_BIN "/usr/bin/wvkbd-mobintl"
 
 /* USB vendor string in /dev/input/by-id/ symlink names */
@@ -37,25 +37,57 @@
 /* Suffix for the keyboard event device (not the mouse/other interfaces) */
 #define KBD_PRODUCT "event-kbd"
 
-/* Display orientation transforms (Sway rotations)
+/* Display orientation transforms when keyboard is docked vs undocked.
  *
  *   0   = normal (no rotation)
  *   90  = 90° clockwise
  *   180 = 180°
  *   270 = 90° counter-clockwise
- *
- * If your display is natively portrait (e.g. 1200×1920):
- *   TRANSFORM_DOCKED = 90   (rotate to landscape when keyboard attached)
- *   TRANSFORM_UNDOCKED = 0  (native portrait in tablet mode)
- *
- * If it's already landscape and you need portrait in tablet mode,
- * swap them the other way. Tweak with:
- *   swaymsg output DSI-1 transform 90
- *   swaymsg output DSI-1 transform 270
- * to find the correct orientations.
  */
 #define TRANSFORM_DOCKED 270       /* landscape when keyboard plugged */
 #define TRANSFORM_UNDOCKED 0       /* portrait when keyboard unplugged */
 
 /* Startup delay in ms — lets udev settle before initial detection */
 #define STARTUP_DELAY_MS 500
+
+/* ── kbdd: accelerometer auto-rotation (when keyboard undocked) ───── */
+
+/* Set to 0 to disable auto-rotation and stay at TRANSFORM_UNDOCKED */
+#define ENABLE_AUTO_ROTATE 1
+
+/* IIO device path for the accelerometer.
+ * Find yours with:  find /sys/bus/iio/devices/ -name name -exec cat {} \; -print
+ */
+#define ACCEL_DEV "/sys/devices/platform/soc/11012000.spi/spi_master/spi2/spi2.0/cros-ec-dev.1.auto/cros-ec-sensorhub.2.auto/cros-ec-accel.3.auto/iio:device4"
+
+/* Scale factor from raw → m/s² (cat <accel_dev>/scale) */
+#define ACCEL_SCALE 0.001197100f
+
+/* Minimum gravity component (m/s²) to trust a reading.
+ * ~4 m/s² ≈ half-gravity, filters out noise/shake.
+ */
+#define ACCEL_THRESHOLD 4.0f
+
+/* How often to poll accelerometer in tablet mode (milliseconds) */
+#define ACCEL_POLL_MS 200
+
+/* Number of consecutive matching reads before switching orientation.
+ * Prevents rapid flipping when holding at 45° angles.
+ */
+#define ACCEL_DEBOUNCE 5
+
+/* ─── Axis → transform mapping ──────────────────────────────────────
+ *
+ * When the device is held in a given orientation, one accelerometer axis
+ * points upward (against gravity). The mapping below says:
+ *
+ *   "If the dominant axis is +Y → apply sway transform ..."
+ *
+ * Adjust these if your sensor is mounted at 90° to the display
+ * (common on Chrome OS devices where the EC accel is on the base).
+ * Check /tmp/kbdd.log to see which axis is dominant in each orientation.
+ */
+#define AXIS_PLUS_Y_TRANSFORM  270   /* landscape */
+#define AXIS_MINUS_Y_TRANSFORM 90    /* landscape other side */
+#define AXIS_PLUS_X_TRANSFORM  0     /* portrait normal */
+#define AXIS_MINUS_X_TRANSFORM 180   /* portrait inverted */
