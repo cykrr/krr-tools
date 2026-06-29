@@ -10,12 +10,16 @@ BUILDDIR   := ./build
 BARR     := barr
 BATR     := batr
 KBDD     := kbdd
+QUICKS   := quicks
 
 SOURCES  := barr/barr.c batr/batr.c kbdd/kbdd.c
+SCRIPTS  := quicks/quicks
 HEADERS  := config.h
 
 CFLAGS   := -I.
 TARGETS  := $(BUILDDIR)/$(BARR) $(BUILDDIR)/$(BATR) $(BUILDDIR)/$(KBDD)
+INSTALL_BINS := $(BARR) $(BATR) $(KBDD)
+INSTALL_SCRIPTS := $(QUICKS)
 
 .PHONY: all install uninstall clean
 
@@ -47,12 +51,13 @@ install: all
 	@install -m 755 $(BUILDDIR)/$(BARR) $(BINDIR)/$(BARR)
 	@install -m 755 $(BUILDDIR)/$(BATR) $(BINDIR)/$(BATR)
 	@install -m 755 $(BUILDDIR)/$(KBDD) $(BINDIR)/$(KBDD)
+	@install -m 755 quicks/quicks $(BINDIR)/$(QUICKS)
 	@echo "Peak Sway tools installed."
 
 # Remove from ~/.local/bin
 uninstall:
 	@echo "Removing binaries..."
-	@rm -f $(BINDIR)/$(BARR) $(BINDIR)/$(BATR) $(BINDIR)/$(KBDD)
+	@rm -f $(BINDIR)/$(BARR) $(BINDIR)/$(BATR) $(BINDIR)/$(KBDD) $(BINDIR)/$(QUICKS)
 
 # Clean build artifacts
 clean:

@@ -61,6 +61,12 @@ static inline float ffabs(float x) { return x < 0.0f ? -x : x; }
 #define KBDD_LOG "/tmp/kbdd.log"
 #endif
 
+/* Path to rotation-lock flag file. When this file exists, auto-rotation
+ * is suspended and the display stays at its current transform. */
+#ifndef ROTATION_LOCK_FILE
+#define ROTATION_LOCK_FILE "/tmp/kbdd-rotation-lock"
+#endif
+
 /* ────────────────────────────────────────────────────────────────────
  *  Logging
  * ──────────────────────────────────────────────────────────────────── */
@@ -241,23 +247,82 @@ set_transform(int transform)
 
 #if ENABLE_AUTO_ROTATE
 
+/* Read a sysfs attribute from the accel device. Auto-detects the device
+ * on first call by scanning /sys/bus/iio/devices/ for one whose `name`
+ * matches ACCEL_NAME (e.g. "cros-ec-accel") and has in_accel_x_raw.
+ * Falls back to the configured ACCEL_DEV path. */
 static int
 read_accel_raw(const char *attr)
 {
+    static char dev_path[256] = "";
     char path[384];
-    snprintf(path, sizeof(path), "%s/%s", ACCEL_DEV, attr);
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) {
-        log_msg("accel: open failed %s (%m)\n", path);
-        return 0;
+
+    if (dev_path[0] == '\0') {
+        /* Scan /sys/bus/iio/devices/iio:device* for a matching accel */
+        DIR *dir = opendir("/sys/bus/iio/devices");
+        if (dir) {
+            struct dirent *e;
+            while ((e = readdir(dir)) != NULL) {
+                if (strncmp(e->d_name, "iio:device", 10) != 0)
+                    continue;
+
+                /* Read the `name` file for this device */
+                char name_path[320];
+                snprintf(name_path, sizeof(name_path),
+                         "/sys/bus/iio/devices/%s/name", e->d_name);
+                int fd = open(name_path, O_RDONLY);
+                if (fd < 0) continue;
+                char name[64];
+                int n = read(fd, name, sizeof(name) - 1);
+                close(fd);
+                if (n <= 0) continue;
+                name[n] = '\0';
+                /* Strip trailing newline */
+                if (n > 0 && name[n-1] == '\n') name[n-1] = '\0';
+
+                /* Match by configured name or check for "accel" */
+                int match = 0;
+#ifdef ACCEL_NAME
+                if (ACCEL_NAME[0] && strcmp(name, ACCEL_NAME) == 0)
+                    match = 1;
+#else
+                if (strstr(name, "accel") != NULL) match = 1;
+#endif
+
+                if (match) {
+                    /* Verify it has acceleration axes */
+                    char check[352];
+                    snprintf(check, sizeof(check),
+                             "/sys/bus/iio/devices/%s/in_accel_x_raw",
+                             e->d_name);
+                    if (access(check, F_OK) == 0) {
+                        snprintf(dev_path, sizeof(dev_path),
+                                 "/sys/bus/iio/devices/%s", e->d_name);
+                        log_msg("accel: found %s at %s (name=%s)\n",
+                                e->d_name, dev_path, name);
+                        break;
+                    }
+                }
+            }
+            closedir(dir);
+        }
+
+        /* Fallback to configured path */
+        if (dev_path[0] == '\0') {
+            strncpy(dev_path, ACCEL_DEV, sizeof(dev_path) - 1);
+            dev_path[sizeof(dev_path) - 1] = '\0';
+            log_msg("accel: fallback to configured ACCEL_DEV %s\n", dev_path);
+        }
     }
+
+    snprintf(path, sizeof(path), "%s/%s", dev_path, attr);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+
     char buf[32];
     int n = read(fd, buf, sizeof(buf) - 1);
     close(fd);
-    if (n <= 0) {
-        log_msg("accel: read failed %s (%m)\n", path);
-        return 0;
-    }
+    if (n <= 0) return 0;
     buf[n] = '\0';
     return atoi(buf);
 }
@@ -516,50 +581,49 @@ main(void)
         /* ─ accelerometer auto-rotation (only when undocked) ─ */
 #if ENABLE_AUTO_ROTATE
         if (!kb_connected) {
-            int t = detect_orientation();
             iterations++;
 
-            if (t >= 0 && t != current_transform) {
-                log_msg("main: t=%d != current=%d, pend=%d db=%d\n",
-                        t, current_transform, pending_transform, orient_debounce);
-
-                if (t == pending_transform) {
-                    orient_debounce++;
-                } else {
-                    pending_transform = t;
-                    orient_debounce = 0;
-                }
-
-                if (orient_debounce >= ACCEL_DEBOUNCE) {
-                    log_msg("main: DEBOUNCE REACHED! applying transform %d\n", t);
-                    set_transform(t);
-                    orient_debounce = 0;
-                    pending_transform = -1;
-
-                    int is_portrait = (t == AXIS_PLUS_X_TRANSFORM ||
-                                       t == AXIS_MINUS_X_TRANSFORM);
-                    log_msg("main: is_portrait=%d kb_shown=%d\n",
-                            is_portrait, portrait_kb_shown);
-                    if (is_portrait && !portrait_kb_shown) {
-                        start_osk();
-                    } else if (!is_portrait && portrait_kb_shown) {
-                        stop_osk();
-                    }
-                }
-            } else {
-                if (orient_debounce > 0 || pending_transform >= 0) {
-                    log_msg("main: reset debounce (t=%d == current=%d)\n",
-                            t, current_transform);
-                }
+            /* Check rotation lock */
+            if (access(ROTATION_LOCK_FILE, F_OK) == 0) {
+                if (iterations % 50 == 0)
+                    log_msg("main: rotation-locked, keeping %d\n",
+                            current_transform);
                 orient_debounce = 0;
                 pending_transform = -1;
+            } else {
+                int t = detect_orientation();
+
+                if (t >= 0 && t != current_transform) {
+                    if (t == pending_transform) {
+                        orient_debounce++;
+                    } else {
+                        pending_transform = t;
+                        orient_debounce = 0;
+                    }
+
+                    if (orient_debounce >= ACCEL_DEBOUNCE) {
+                        log_msg("main: applying transform %d\n", t);
+                        set_transform(t);
+                        orient_debounce = 0;
+                        pending_transform = -1;
+
+                        int is_portrait = (t == AXIS_PLUS_X_TRANSFORM ||
+                                           t == AXIS_MINUS_X_TRANSFORM);
+                        if (is_portrait && !portrait_kb_shown)
+                            start_osk();
+                        else if (!is_portrait && portrait_kb_shown)
+                            stop_osk();
+                    }
+                } else {
+                    orient_debounce = 0;
+                    pending_transform = -1;
+                }
             }
 
-            /* Log every 50 iterations (~10s) to avoid log spam */
-            if (iterations % 50 == 0) {
-                log_msg("main: alive (iter=%d kb=%d transform=%d osk=%d)\n",
-                        iterations, kb_connected, current_transform, osk_pid);
-            }
+            if (iterations % 50 == 0)
+                log_msg("main: alive iter=%d kb=%d t=%d osk=%d lock=%d\n",
+                        iterations, kb_connected, current_transform, osk_pid,
+                        access(ROTATION_LOCK_FILE, F_OK) == 0);
         }
 #endif /* ENABLE_AUTO_ROTATE */
     }

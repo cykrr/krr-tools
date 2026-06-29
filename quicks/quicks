@@ -1,0 +1,112 @@
+#!/bin/sh
+# quicks — Quick Settings Panel for Sway tablets
+# Shows a popup with rotation lock, brightness, and volume controls.
+# Depends on: yad, brightnessctl, wpctl
+#
+# Install: install -m 755 quicks/quicks ~/.local/bin/quicks
+# Then bind a gesture/swipe to launch it.
+
+set -e
+
+LOCKFILE="${XDG_CACHE_HOME:-$HOME/.cache}/kbdd-rotation-lock"
+BATT_CAP="${BATT_CAP:-/sys/class/power_supply/sbs-12-000b/capacity}"
+BATT_STA="${BATT_STA:-/sys/class/power_supply/sbs-12-000b/status}"
+
+# ── helpers ──────────────────────────────────────────────────────────
+
+get_brightness() {
+    brightnessctl get 2>/dev/null || echo 50
+}
+
+get_brightness_max() {
+    brightnessctl max 2>/dev/null || echo 100
+}
+
+get_volume() {
+    wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>/dev/null \
+        | awk '{printf "%d", $2 * 100}'
+    echo ""
+}
+
+get_battery() {
+    cap="$(cat "$BATT_CAP" 2>/dev/null || echo "?")"
+    sta="$(cat "$BATT_STA" 2>/dev/null || echo "")"
+    icon=""
+    case "$sta" in
+        Discharging) icon="" ;;
+        Charging)    icon="⚡" ;;
+        Full)        icon="●" ;;
+    esac
+    echo "${icon}${cap}%"
+}
+
+get_rotation_lock() {
+    [ -f "$LOCKFILE" ] && echo TRUE || echo FALSE
+}
+
+# ── build yad command ────────────────────────────────────────────────
+
+BRIGHTNESS=$(get_brightness)
+BRIGHTNESS_MAX=$(get_brightness_max)
+BRIGHTNESS_PCT=$(( BRIGHTNESS * 100 / BRIGHTNESS_MAX ))
+VOLUME=$(get_volume)
+BATTERY=$(get_battery)
+ROTATION=$(get_rotation_lock)
+
+export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}"
+
+# yad --form returns tab-separated values:
+#   RotationLock<TAB>Brightness<TAB>Volume
+# Scale fields output the value, checkbox outputs TRUE/FALSE
+result=$(yad --title="Quick Settings" \
+    --center \
+    --fixed \
+    --undecorated \
+    --skip-taskbar \
+    --sticky \
+    --borders=20 \
+    --window-icon=preferences-system \
+    --form \
+    --field="🔒 Rotation Lock:CHK" "$ROTATION" \
+    --field="☀️ Brightness:SCL" "$BRIGHTNESS_PCT" 0 100 5 \
+    --field="🔊 Volume:SCL" "$VOLUME" 0 100 5 \
+    --field=":LBL" "$BATTERY" \
+    --button="Close!gtk-close:0" \
+    --timeout=8 \
+    --timeout-indicator=bottom)
+
+exitcode=$?
+
+# ── apply settings ───────────────────────────────────────────────────
+
+if [ $exitcode -eq 0 ] || [ $exitcode -eq 70 ]; then
+    # Parse result (tab-separated)
+    old_ifs="$IFS"
+    IFS='|'
+    set -- $result
+    IFS="$old_ifs"
+
+    new_rotation="${1:-$ROTATION}"
+    new_brightness="${2:-$BRIGHTNESS_PCT}"
+    new_volume="${3:-$VOLUME}"
+
+    # Rotation lock
+    if [ "$new_rotation" = "TRUE" ]; then
+        touch "$LOCKFILE"
+        notify-send --app-name=quicks "Rotation locked" \
+            "Auto-rotation suspended" --urgency=low
+    else
+        rm -f "$LOCKFILE"
+    fi
+
+    # Brightness
+    if [ "$new_brightness" != "$BRIGHTNESS_PCT" ]; then
+        target_pct=$(( new_brightness * BRIGHTNESS_MAX / 100 ))
+        brightnessctl set "$target_pct" >/dev/null 2>&1
+    fi
+
+    # Volume
+    if [ "$new_volume" != "$VOLUME" ]; then
+        wpctl set-volume @DEFAULT_AUDIO_SINK@ "${new_volume}%" >/dev/null 2>&1
+    fi
+fi

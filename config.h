@@ -55,10 +55,16 @@
 /* Set to 0 to disable auto-rotation and stay at TRANSFORM_UNDOCKED */
 #define ENABLE_AUTO_ROTATE 1
 
-/* IIO device path for the accelerometer.
- * Find yours with:  find /sys/bus/iio/devices/ -name name -exec cat {} \; -print
+/* IIO device path for the accelerometer (fallback if auto-detect fails).
+ * Find yours with:  for d in /sys/bus/iio/devices/iio:device*; do
+ *                     echo "$d: $(cat $d/name)"; done
  */
-#define ACCEL_DEV "/sys/devices/platform/soc/11012000.spi/spi_master/spi2/spi2.0/cros-ec-dev.1.auto/cros-ec-sensorhub.2.auto/cros-ec-accel.3.auto/iio:device4"
+#define ACCEL_DEV "/sys/devices/platform/soc/11012000.spi/spi_master/spi2/spi2.0/cros-ec-dev.1.auto/cros-ec-sensorhub.2.auto/cros-ec-accel.3.auto/iio:device5"
+
+/* Device name to match when auto-detecting (leave empty to match
+ * any device whose name contains "accel").
+ * On Chrome OS devices this is typically "cros-ec-accel". */
+#define ACCEL_NAME "cros-ec-accel"
 
 /* Scale factor from raw → m/s² (cat <accel_dev>/scale) */
 #define ACCEL_SCALE 0.001197100f

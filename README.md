@@ -9,7 +9,8 @@ Designed for maximum battery life and zero process-forking overhead.
 | :--- | :--- | :--- |
 | **`barr`** | **Status Daemon** | Continuous stream for `swaybar`. Handles time & battery telemetry. |
 | **`batr`** | **Logic Gate** | High-speed battery check for `swayidle` (replacement for `onbat`). |
-| **`kbdd`** | **Keyboard Dock Daemon** | Watches for keyboard dock/undock → rotates display + toggles on-screen keyboard. |
+| **`kbdd`** | **Keyboard Dock Daemon** | Watches for keyboard dock/undock → rotates display + toggles virtual keyboard (wvkbd). |
+| **`quicks`** | **Quick Settings Panel** | Swipe-down popup with rotation lock, brightness, volume, battery. |
 
 ## ⚡ Why C? (The "Peak" Advantage)
 On a tablet, every CPU wake-up costs battery. 
