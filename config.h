@@ -4,11 +4,30 @@
  * Edit paths below to match your hardware.
  * ──────────────────────────────────────────────────────────────────── */
 
+#include <stdio.h>
+#include <stdlib.h>
+
 /* ── barr (status bar) ────────────────────────────────────────────── */
 
+/* Battery power-supply name: read from $BAT, defaulting to BAT0.
+ * e.g. BAT="sbs-12-000b" barr */
+#define BATT_NAME_DEFAULT "BAT0"
+
+static inline const char *batt_name(void) {
+    const char *name = getenv("BAT");
+    return (name && *name) ? name : BATT_NAME_DEFAULT;
+}
+
+static inline const char *batt_path(const char *attr) {
+    static char path[256];
+    snprintf(path, sizeof(path), "/sys/class/power_supply/%s/%s",
+             batt_name(), attr);
+    return path;
+}
+
 /* Sysfs paths for your battery */
-#define BATT_CAP "/sys/class/power_supply/sbs-12-000b/capacity"
-#define BATT_STA "/sys/class/power_supply/sbs-12-000b/status"
+#define BATT_CAP batt_path("capacity")
+#define BATT_STA batt_path("status")
 
 /* Update interval in seconds */
 #define INTERVAL 5
